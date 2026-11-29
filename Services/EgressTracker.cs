@@ -14,6 +14,8 @@ namespace DeltaniumStore.Services
     public interface IEgressTracker
     {
         void MapBlock(string blockId, string fileId);
+        /// <summary>Blocks uploaded for any of these fileIds (content blocks map to the owner's fileId).</summary>
+        List<string> BlocksOf(IEnumerable<string> fileIds);
         void RecordBlockServed(string blockId, long bytes);
         void RecordFileServed(string fileId, long bytes);
         List<(string FileId, long Bytes)> Drain();
@@ -78,6 +80,12 @@ namespace DeltaniumStore.Services
             if (string.IsNullOrWhiteSpace(blockId) || string.IsNullOrWhiteSpace(fileId)) return;
             _blockToFile[blockId] = fileId;
             lock (_gate) File.WriteAllText(_mapPath, JsonConvert.SerializeObject(_blockToFile));
+        }
+
+        public List<string> BlocksOf(IEnumerable<string> fileIds)
+        {
+            var ids = new HashSet<string>(fileIds, StringComparer.Ordinal);
+            return _blockToFile.Where(kv => ids.Contains(kv.Value)).Select(kv => kv.Key).ToList();
         }
 
         public void RecordBlockServed(string blockId, long bytes)

@@ -12,10 +12,14 @@ using Microsoft.Extensions.Logging;
 namespace DeltaniumStore.Services
 {
     /// <summary>
-    /// Deletes items nobody pays for any more, using the chain alone. Central publishes each item's term on chain
-    /// (StorageTerm txs: paid until, delete after); this Store reads them from its Blocker, checks Central's
-    /// signature on every tx itself, and deletes an item it holds once the chain says its deleteAfter has passed.
-    /// Items with no term on chain are never deleted.
+    /// Deletes items nobody pays for any more, using the chain alone. Central books each item's term as a 0 D ledger
+    /// row (term:*, with its deleteAfter) and publishes it in its LedgerRows txs; this Store reads them from its
+    /// Blocker, checks Central's signature on every tx itself, and deletes an item it holds once the chain says its
+    /// deleteAfter has passed. Items with no term on chain are never deleted.
+    ///
+    /// The item's other rows (one per reader) are those uploaded under its storage contract with this Store, when that
+    /// contract covers this item alone; its blocks are the ones uploaded for those rows (the egress block map), plus
+    /// the block list an old StorageTerm tx gave.
     ///
     /// Reactions and comments on a deleted post have terms of their own and are not deleted here: the Store reports
     /// them to Central, which stops renewing them, and their own term on chain then runs out.
@@ -27,12 +31,17 @@ namespace DeltaniumStore.Services
         private readonly StorageTermIndex _index;
         private readonly IConfiguration _config;
         private readonly ILogger<EndedStorageCleanupService> _log;
+        private readonly IEgressTracker? _egress;
+        private readonly IStorageContractService? _contracts;
         private readonly TimeSpan _interval;
         private readonly bool _enabled;
 
         public EndedStorageCleanupService(IServiceProvider services, IFileStorageService files, StorageTermIndex index,
-            IConfiguration config, ILogger<EndedStorageCleanupService> log)
+            IConfiguration config, ILogger<EndedStorageCleanupService> log, IEgressTracker? egress = null,
+            IStorageContractService? contracts = null)
         {
+            _egress = egress;
+            _contracts = contracts;
             _services = services;
             _files = files;
             _index = index;
@@ -55,10 +64,10 @@ namespace DeltaniumStore.Services
                         _log.LogWarning("[Cleanup] Central public key unknown: chain terms cannot be checked, nothing deleted");
                     else
                     {
-                        var r = await RunOnceAsync(_services.GetRequiredService<IStorageTermSource>(), key,
+                        var r = await RunOnceAsync(_services.GetRequiredService<ILedgerRowsSource>(), key,
                             _services.GetRequiredService<ICentralApiService>(), DateTimeOffset.UtcNow.ToUnixTimeSeconds(), stoppingToken);
                         if (r.Read > 0 || r.Items > 0)
-                            _log.LogInformation("[Cleanup] Chain: {Read} StorageTerm tx(s) read, {Rejected} rejected (bad signature); " +
+                            _log.LogInformation("[Cleanup] Chain: {Read} LedgerRows tx(s) read, {Rejected} rejected (bad signature); " +
                                 "{Items} item(s) past their term: deleted {Entries} metadata row(s), {Blocks} block(s); {Reported} reaction(s)/comment(s) reported",
                                 r.Read, r.Rejected, r.Items, r.Entries, r.Blocks, r.Reported);
                     }
@@ -74,7 +83,7 @@ namespace DeltaniumStore.Services
         public record PassResult(int Read, int Rejected, int Items, int Entries, int Blocks, int Reported);
 
         /// <summary>One pass: read new terms from the chain, then delete what they say has run out.</summary>
-        public async Task<PassResult> RunOnceAsync(IStorageTermSource chain, string centralPublicKey, ICentralApiService central,
+        public async Task<PassResult> RunOnceAsync(ILedgerRowsSource chain, string centralPublicKey, ICentralApiService central,
             long nowUnix, CancellationToken ct = default)
         {
             var sync = await _index.SyncAsync(chain, centralPublicKey);
@@ -83,7 +92,10 @@ namespace DeltaniumStore.Services
             foreach (var (fileId, term) in due)
             {
                 ct.ThrowIfCancellationRequested();
-                var d = await _files.DeleteEndedItemAsync(fileId, term.Blocks ?? new());
+                var rows = await RowsOfItemAsync(fileId);
+                var blockIds = new HashSet<string>(term.Blocks ?? new(), StringComparer.Ordinal);
+                if (_egress != null) blockIds.UnionWith(_egress.BlocksOf(rows.Append(fileId)));
+                var d = await _files.DeleteEndedItemAsync(fileId, blockIds, rows);
                 entries += d.Entries;
                 blocks += d.Blocks;
                 if (d.ChildFileIds.Count > 0)
@@ -94,6 +106,20 @@ namespace DeltaniumStore.Services
                 _index.MarkDeleted(fileId);
             }
             return new PassResult(sync?.Read ?? 0, sync?.Rejected ?? 0, due.Count, entries, blocks, reported);
+        }
+
+        /// <summary>
+        /// The item's reader rows on this Store: rows uploaded under the same storage contract as the item's own row,
+        /// when that contract names this item alone (an old shared contract, e.g. a chat bundle, is never followed).
+        /// </summary>
+        private async Task<List<string>> RowsOfItemAsync(string fileId)
+        {
+            if (_contracts == null) return new();
+            var own = (await _files.GetAllMetadataForFileAsync(fileId)).FirstOrDefault(m => !string.IsNullOrEmpty(m.ContractId));
+            if (own?.ContractId == null) return new();
+            var contract = await _contracts.GetContractAsync(own.ContractId);
+            if (contract == null || contract.FileIds.Count != 1 || contract.FileIds[0] != fileId) return new();
+            return (await _files.ListMetadataByContractAsync(own.ContractId)).Select(m => m.FileId).Where(id => id != fileId).Distinct().ToList();
         }
     }
 }

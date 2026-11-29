@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -13,43 +14,45 @@ using Microsoft.Extensions.Configuration;
 
 namespace DeltaniumStore.Services
 {
-    /// <summary>One StorageTerm tx as the chain returns it.</summary>
-    public record StorageTermTx(string Id, string From, long Timestamp, string Signature, long BlockHeight, string Terms);
+    /// <summary>One LedgerRows tx (one part of one anchored ledger window) as the chain returns it.</summary>
+    public record LedgerRowsTx(string Id, string From, long Timestamp, string Signature, long BlockHeight,
+        long AnchorSeq, int Part, int Parts, string Rows);
 
-    /// <summary>Reads confirmed StorageTerm txs from a Blocker (oldest first, above a height).</summary>
-    public interface IStorageTermSource
+    /// <summary>Reads confirmed LedgerRows txs from a Blocker (oldest first, above a height).</summary>
+    public interface ILedgerRowsSource
     {
         /// <summary>Null when the Blocker cannot be reached.</summary>
-        Task<List<StorageTermTx>?> FetchAsync(long afterHeight, int limit);
+        Task<List<LedgerRowsTx>?> FetchAsync(long afterHeight, int limit);
     }
 
-    public class BlockerStorageTermSource : IStorageTermSource
+    public class BlockerLedgerRowsSource : ILedgerRowsSource
     {
         private readonly HttpClient _http;
         private readonly string _blockerApi;
 
-        public BlockerStorageTermSource(HttpClient http, IConfiguration config)
+        public BlockerLedgerRowsSource(HttpClient http, IConfiguration config)
         {
             _http = http;
             _http.Timeout = TimeSpan.FromSeconds(30);
             _blockerApi = (config["Blockchain:BlockerApi"] ?? "http://localhost:5003").TrimEnd('/');
         }
 
-        public async Task<List<StorageTermTx>?> FetchAsync(long afterHeight, int limit)
+        public async Task<List<LedgerRowsTx>?> FetchAsync(long afterHeight, int limit)
         {
             try
             {
                 using var doc = JsonDocument.Parse(await _http.GetStringAsync(
-                    $"{_blockerApi}/api/explorer/storage-terms?afterHeight={afterHeight}&limit={limit}"));
-                var list = new List<StorageTermTx>();
+                    $"{_blockerApi}/api/explorer/ledger-rows?afterHeight={afterHeight}&limit={limit}"));
+                var list = new List<LedgerRowsTx>();
                 if (!doc.RootElement.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array) return list;
                 foreach (var it in items.EnumerateArray())
                 {
-                    string S(string n) => it.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
-                    long L(string n) => it.TryGetProperty(n, out var v) && v.TryGetInt64(out var x) ? x : 0;
-                    var terms = it.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Object &&
-                                d.TryGetProperty("terms", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() ?? "" : "";
-                    list.Add(new StorageTermTx(S("id"), S("from"), L("timestamp"), S("signature"), L("blockHeight"), terms));
+                    string S(JsonElement e, string n) => e.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+                    long L(JsonElement e, string n) =>
+                        e.TryGetProperty(n, out var v) && (v.ValueKind == JsonValueKind.Number ? v.TryGetInt64(out var x) : long.TryParse(v.GetString(), out x)) ? x : 0;
+                    if (!it.TryGetProperty("data", out var d) || d.ValueKind != JsonValueKind.Object) continue;
+                    list.Add(new LedgerRowsTx(S(it, "id"), S(it, "from"), L(it, "timestamp"), S(it, "signature"), L(it, "blockHeight"),
+                        L(d, "anchorSeq"), (int)L(d, "part"), (int)L(d, "parts"), S(d, "rows")));
                 }
                 return list;
             }
@@ -62,20 +65,24 @@ namespace DeltaniumStore.Services
     }
 
     /// <summary>
-    /// What the chain says about each stored item: paid until when and from when it may be deleted. Built only from
-    /// StorageTerm txs whose Central signature this Store checked itself; nothing is taken from Central's API.
-    /// Persisted in &lt;storage&gt;/storage_terms.json with the last block height read.
+    /// What the chain says about each stored item: from when it may be deleted. Central books each change of an item's
+    /// term as a 0 D ledger row (<c>kind = "term:{status}"</c>, <c>refId = "{fileId}:{deleteAfter}"</c>) and publishes
+    /// it in its LedgerRows txs; this index is built only from LedgerRows txs whose Central signature this Store
+    /// checked itself, nothing is taken from Central's API. Persisted in &lt;storage&gt;/ledger_terms.json with the
+    /// last block height read.
+    ///
+    /// Until 2026-11-28 terms came as StorageTerm txs, which also listed each item's block ids. Those lists (and the
+    /// items already deleted) are carried over once from the old storage_terms.json, because blocks stored before
+    /// then are not linked to their item any other way.
     /// </summary>
     public class StorageTermIndex
     {
         public class Term
         {
             [JsonPropertyName("status")] public string Status { get; set; } = "";
-            [JsonPropertyName("paidUntil")] public long PaidUntil { get; set; }
             [JsonPropertyName("deleteAfter")] public long DeleteAfter { get; set; }
             [JsonPropertyName("blocks")] public List<string>? Blocks { get; set; }
             [JsonPropertyName("height")] public long Height { get; set; }
-            [JsonPropertyName("ts")] public long Timestamp { get; set; }
             [JsonPropertyName("deleted")] public bool Deleted { get; set; }
         }
 
@@ -85,38 +92,46 @@ namespace DeltaniumStore.Services
             public Dictionary<string, Term> Items { get; set; } = new();
         }
 
-        private sealed record Entry(
-            [property: JsonPropertyName("fileId")] string FileId,
-            [property: JsonPropertyName("status")] string Status,
-            [property: JsonPropertyName("paidUntil")] long PaidUntil,
-            [property: JsonPropertyName("deleteAfter")] long DeleteAfter,
-            [property: JsonPropertyName("blocks")] List<string>? Blocks);
+        private sealed record Row(
+            [property: JsonPropertyName("kind")] string? Kind,
+            [property: JsonPropertyName("refId")] string? RefId);
 
+        private const string KindPrefix = "term:";
         private readonly string _path;
         private readonly object _gate = new();
         private State _state;
 
         public StorageTermIndex(string storageBasePath)
         {
-            _path = Path.Combine(storageBasePath, "storage_terms.json");
-            _state = Load();
+            _path = Path.Combine(storageBasePath, "ledger_terms.json");
+            _state = Load(Path.Combine(storageBasePath, "storage_terms.json"));
         }
 
         public long AfterHeight { get { lock (_gate) return _state.AfterHeight; } }
 
         public Term? Get(string fileId) { lock (_gate) return _state.Items.TryGetValue(fileId, out var t) ? t : null; }
 
-        public static string SignPayload(string id, long timestamp, string terms) =>
-            $"STORAGETERM|{id}|{timestamp}|{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(terms))).ToLowerInvariant()}";
+        public static string SignPayload(string id, long timestamp, long anchorSeq, int part, int parts, string rows) =>
+            $"LEDGERROWS|{id}|{timestamp}|{anchorSeq}|{part}|{parts}|{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rows))).ToLowerInvariant()}";
 
-        /// <summary>A tx counts only if Central (by its public key) signed exactly this id, time and terms.</summary>
-        public static bool IsAuthentic(StorageTermTx tx, string centralPublicKey) =>
+        /// <summary>A tx counts only if Central (by its public key) signed exactly this id, time, window and rows.</summary>
+        public static bool IsAuthentic(LedgerRowsTx tx, string centralPublicKey) =>
             string.Equals(tx.From, centralPublicKey, StringComparison.OrdinalIgnoreCase) &&
-            tx.Terms.Length > 0 &&
-            CentralRequestAuth.Verify(centralPublicKey, NetworkScope.Scope(SignPayload(tx.Id, tx.Timestamp, tx.Terms)), tx.Signature);
+            tx.Rows.Length > 0 &&
+            CentralRequestAuth.Verify(centralPublicKey,
+                NetworkScope.Scope(SignPayload(tx.Id, tx.Timestamp, tx.AnchorSeq, tx.Part, tx.Parts, tx.Rows)), tx.Signature);
 
-        /// <summary>Reads new StorageTerm txs from the chain. Returns (txs read, txs rejected) or null when unreachable.</summary>
-        public async Task<(int Read, int Rejected)?> SyncAsync(IStorageTermSource source, string centralPublicKey, int maxPages = 50)
+        /// <summary>A published term row read back: null when the row is not a term.</summary>
+        public static (string FileId, string Status, long DeleteAfter)? ParseTerm(string? kind, string? refId)
+        {
+            if (kind == null || !kind.StartsWith(KindPrefix, StringComparison.Ordinal) || string.IsNullOrEmpty(refId)) return null;
+            var i = refId.LastIndexOf(':');
+            if (i <= 0 || !long.TryParse(refId[(i + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var deleteAfter)) return null;
+            return (refId[..i], kind[KindPrefix.Length..], deleteAfter);
+        }
+
+        /// <summary>Reads new LedgerRows txs from the chain. Returns (txs read, txs rejected) or null when unreachable.</summary>
+        public async Task<(int Read, int Rejected)?> SyncAsync(ILedgerRowsSource source, string centralPublicKey, int maxPages = 50)
         {
             int read = 0, rejected = 0;
             for (var page = 0; page < maxPages; page++)
@@ -126,15 +141,16 @@ namespace DeltaniumStore.Services
                 if (txs.Count == 0) break;
                 lock (_gate)
                 {
-                    foreach (var tx in txs)
+                    // Chain order: block height, then window and part, then row order (later rows win).
+                    foreach (var tx in txs.OrderBy(t => t.BlockHeight).ThenBy(t => t.AnchorSeq).ThenBy(t => t.Part))
                     {
                         read++;
                         if (!IsAuthentic(tx, centralPublicKey)) { rejected++; continue; }
-                        List<Entry> entries;
-                        try { entries = JsonSerializer.Deserialize<List<Entry>>(tx.Terms) ?? new(); }
+                        List<Row> rows;
+                        try { rows = JsonSerializer.Deserialize<List<Row>>(tx.Rows) ?? new(); }
                         catch (JsonException) { rejected++; continue; }
-                        foreach (var e in entries.Where(e => !string.IsNullOrWhiteSpace(e.FileId)))
-                            Apply(e, tx.BlockHeight, tx.Timestamp);
+                        foreach (var r in rows)
+                            if (ParseTerm(r.Kind, r.RefId) is { } t) Apply(t.FileId, t.Status, t.DeleteAfter, tx.BlockHeight);
                     }
                     _state.AfterHeight = Math.Max(_state.AfterHeight, txs.Max(t => t.BlockHeight));
                     Save();
@@ -143,18 +159,16 @@ namespace DeltaniumStore.Services
             return (read, rejected);
         }
 
-        private void Apply(Entry e, long height, long ts)
+        private void Apply(string fileId, string status, long deleteAfter, long height)
         {
-            _state.Items.TryGetValue(e.FileId, out var cur);
-            if (cur != null && (cur.Height > height || (cur.Height == height && cur.Timestamp > ts))) return; // older news
-            _state.Items[e.FileId] = new Term
+            _state.Items.TryGetValue(fileId, out var cur);
+            if (cur != null && cur.Height > height) return; // older news
+            _state.Items[fileId] = new Term
             {
-                Status = e.Status,
-                PaidUntil = e.PaidUntil,
-                DeleteAfter = e.DeleteAfter,
-                Blocks = e.Blocks ?? cur?.Blocks, // block ids are published once
+                Status = status,
+                DeleteAfter = deleteAfter,
+                Blocks = cur?.Blocks,
                 Height = height,
-                Timestamp = ts,
                 // Paid again after a deletion would be a Central bug; the data is gone either way.
                 Deleted = cur?.Deleted == true,
             };
@@ -164,7 +178,7 @@ namespace DeltaniumStore.Services
         public List<(string FileId, Term Term)> Due(long nowUnix)
         {
             lock (_gate)
-                return _state.Items.Where(kv => !kv.Value.Deleted && kv.Value.DeleteAfter > 0 && kv.Value.DeleteAfter <= nowUnix)
+                return _state.Items.Where(kv => !kv.Value.Deleted && kv.Value.Height >= 0 && kv.Value.DeleteAfter > 0 && kv.Value.DeleteAfter <= nowUnix)
                     .Select(kv => (kv.Key, kv.Value)).ToList();
         }
 
@@ -177,14 +191,30 @@ namespace DeltaniumStore.Services
             }
         }
 
-        private State Load()
+        private State Load(string legacyPath)
         {
-            try { return File.Exists(_path) ? JsonSerializer.Deserialize<State>(File.ReadAllText(_path)) ?? new State() : new State(); }
+            try
+            {
+                if (File.Exists(_path)) return JsonSerializer.Deserialize<State>(File.ReadAllText(_path)) ?? new State();
+            }
             catch (Exception ex)
             {
                 Console.WriteLine($"[StorageTerms] {_path} unreadable, re-reading the chain: {ex.Message}");
-                return new State();
             }
+            // First start on ledger terms: keep what only the old StorageTerm index knew (block lists, deletions).
+            // Height -1 marks them as not yet confirmed by a term row, so nothing is deleted on their account.
+            var state = new State();
+            try
+            {
+                if (File.Exists(legacyPath))
+                    foreach (var (id, t) in JsonSerializer.Deserialize<State>(File.ReadAllText(legacyPath))?.Items ?? new())
+                        state.Items[id] = new Term { Status = t.Status, Blocks = t.Blocks, Deleted = t.Deleted, Height = -1 };
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[StorageTerms] {legacyPath} unreadable, block lists not carried over: {ex.Message}");
+            }
+            return state;
         }
 
         private void Save()

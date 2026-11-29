@@ -160,13 +160,13 @@ namespace deltanium_store.Tests.Controllers
             _controller.HttpContext.Request.Headers["X-User-PubKey"] = userKey;
             _mockFileStorage.Setup(s => s.GetFileMetadataAsync(postId, userKey))
                 .ReturnsAsync(TestDataBuilder.CreateFileMetadata(type: "post", ownerPubKey: userKey));
-            _mockFileStorage.Setup(s => s.DeleteEndedItemAsync(postId, It.IsAny<IReadOnlyCollection<string>>()))
+            _mockFileStorage.Setup(s => s.DeleteEndedItemAsync(postId, It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<IReadOnlyCollection<string>?>()))
                 .ReturnsAsync(new EndedItemDeletion(2, 1, new List<string>()));
 
             var result = await _controller.DeletePost(postId);
 
             result.Should().BeOfType<OkObjectResult>();
-            _mockFileStorage.Verify(s => s.DeleteEndedItemAsync(postId, It.IsAny<IReadOnlyCollection<string>>()), Times.Once);
+            _mockFileStorage.Verify(s => s.DeleteEndedItemAsync(postId, It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<IReadOnlyCollection<string>?>()), Times.Once);
         }
 
         [Fact]
@@ -181,7 +181,7 @@ namespace deltanium_store.Tests.Controllers
 
             _mockFileStorage.Setup(s => s.GetFileMetadataAsync(postId, userKey)).ReturnsAsync((FileMetadata?)null);
             (await _controller.DeletePost(postId)).Should().BeOfType<NotFoundObjectResult>();
-            _mockFileStorage.Verify(s => s.DeleteEndedItemAsync(It.IsAny<string>(), It.IsAny<IReadOnlyCollection<string>>()), Times.Never);
+            _mockFileStorage.Verify(s => s.DeleteEndedItemAsync(It.IsAny<string>(), It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<IReadOnlyCollection<string>?>()), Times.Never);
         }
 
         [Fact]

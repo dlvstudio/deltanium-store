@@ -29,11 +29,12 @@ namespace DeltaniumStore.Services
         /// <summary>Metadata rows uploaded under a storage contract (StorageOperation resubmit).</summary>
         Task<List<FileMetadata>> ListMetadataByContractAsync(string contractId);
         /// <summary>
-        /// Delete an item whose storage contract ended: its metadata rows (the fileId itself and every row whose
-        /// block 0 is one of <paramref name="blockIds"/>) and its blocks. Returns what was deleted and the fileIds
-        /// of the reactions and comments on it (left in place: they have contracts of their own).
+        /// Delete an item whose storage contract ended: its metadata rows (the fileId itself, <paramref name="alsoRows"/>
+        /// and every row whose block 0 is one of <paramref name="blockIds"/>) and its blocks. Returns what was deleted
+        /// and the fileIds of the reactions and comments on it (left in place: they have contracts of their own).
         /// </summary>
-        Task<EndedItemDeletion> DeleteEndedItemAsync(string fileId, IReadOnlyCollection<string> blockIds);
+        Task<EndedItemDeletion> DeleteEndedItemAsync(string fileId, IReadOnlyCollection<string> blockIds,
+            IReadOnlyCollection<string>? alsoRows = null);
     }
 
     public record EndedItemDeletion(int Entries, int Blocks, List<string> ChildFileIds);
@@ -859,13 +860,15 @@ namespace DeltaniumStore.Services
         private static bool SafeId(string id) =>
             !string.IsNullOrWhiteSpace(id) && id.Length <= 200 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && !id.Contains("..");
 
-        public Task<EndedItemDeletion> DeleteEndedItemAsync(string fileId, IReadOnlyCollection<string> blockIds)
+        public Task<EndedItemDeletion> DeleteEndedItemAsync(string fileId, IReadOnlyCollection<string> blockIds,
+            IReadOnlyCollection<string>? alsoRows = null)
         {
             EnsureStorageDirectories();
             LoadMetadata();
             var blocks = new HashSet<string>(blockIds.Where(SafeId), StringComparer.Ordinal);
+            var rows = new HashSet<string>(alsoRows ?? Array.Empty<string>(), StringComparer.Ordinal) { fileId };
             var entries = _fileMetadataCache.Values
-                .Where(m => m.FileId == fileId || (!string.IsNullOrEmpty(m.FirstBlockId) && blocks.Contains(m.FirstBlockId)))
+                .Where(m => rows.Contains(m.FileId) || (!string.IsNullOrEmpty(m.FirstBlockId) && blocks.Contains(m.FirstBlockId)))
                 .ToList();
             var ids = new HashSet<string>(entries.Select(m => m.FileId)) { fileId };
             var children = _fileMetadataCache.Values
