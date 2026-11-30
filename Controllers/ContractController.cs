@@ -9,6 +9,8 @@ using System.Collections.Generic;
 using Microsoft.Extensions.Configuration;
 using NBitcoin;
 using System.Text.Json;
+using System.Linq;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace DeltaniumStore.Controllers
 {
@@ -261,10 +263,29 @@ namespace DeltaniumStore.Controllers
                     return BadRequest("App signature is invalid. Contract signature must be valid before Storage Node can sign.");
                 }
 
+                // A paid month: this Store signs only once Central has confirmed the fee and that it was paid to it.
+                if (contract.IsMonthly)
+                {
+                    var centralKey = await DeltaniumStore.Security.CentralRequestAuth.GetCentralKeyAsync(
+                        HttpContext.RequestServices.GetRequiredService<IConfiguration>(),
+                        HttpContext.RequestServices.GetService<System.Net.Http.IHttpClientFactory>());
+                    if (string.IsNullOrWhiteSpace(centralKey))
+                        return StatusCode(503, "Central's key is unknown: cannot check the payment, not signing");
+                    if (string.IsNullOrWhiteSpace(request.CentralSignature) ||
+                        !DeltaniumStore.Security.CentralRequestAuth.Verify(centralKey, NetworkScope.Scope(contractHash), request.CentralSignature))
+                        return StatusCode(402, "Central has not confirmed this month's payment (centralSignature missing or invalid)");
+                    contract.CentralSignature = request.CentralSignature;
+                }
+
                 contract.AppSignature = request.AppSignature;
                 contract.StorageNodeSignature = await SignContractAsStorageNodeAsync(contractHash);
                 contract.Status = "Active";
+                // A renewal uploads nothing, so nothing else would put it on chain: submit it now (the resubmit
+                // service retries it if the Blocker is down).
+                if (contract.RenewalOfContractId != null && contract.FileIds.Count == 1)
+                    contract.PendingSubmitFileId = contract.FileIds[0];
                 var updatedV2 = await _contractService.UpdateContractAsync(contract);
+                if (updatedV2.RenewalOfContractId != null) updatedV2 = await SubmitRenewalAsync(updatedV2);
                 var contentEnvelope = StorageContract.GetContractContent(updatedV2);
 
                 return Ok(new
@@ -276,6 +297,7 @@ namespace DeltaniumStore.Controllers
                     contractHash = updatedV2.ContractHash,
                     appSignature = updatedV2.AppSignature,
                     storageNodeSignature = updatedV2.StorageNodeSignature,
+                    centralSignature = updatedV2.CentralSignature,
                     content = contentEnvelope,
                     Message = "Contract signed by both parties (V2 hash) and is now Active. Uploads may proceed."
                 });
@@ -452,6 +474,125 @@ namespace DeltaniumStore.Controllers
         /// <summary>
         /// Get a contract by ID.
         /// </summary>
+        /// <summary>
+        /// Pay one more month for an item this Store holds (direct payment, no escrow). Creates a monthly contract for
+        /// the App to sign (POST sign/{contractId}); it starts where the last paid month ends and covers one calendar
+        /// month. Allowed until the grace period after the last paid month ends.
+        /// </summary>
+        [HttpPost("renew")]
+        public async Task<IActionResult> RenewAsync([FromBody] RenewContractRequest request)
+        {
+            var userPubKey = Request.Headers["X-User-PubKey"].ToString();
+            if (string.IsNullOrEmpty(userPubKey)) return BadRequest("User public key is required");
+            if (request == null || string.IsNullOrWhiteSpace(request.FileId)) return BadRequest("fileId is required");
+            if (request.CentralCharge is not { } charge || charge <= 0 || charge > 1_000_000_000m)
+                return BadRequest("centralCharge (the month's fee) is required");
+
+            var nodeKey = GetStorageNodePublicKey();
+            var months = (await _contractService.ListMonthlyContractsAsync(nodeKey, userPubKey))
+                .Where(c => c.FileIds[0] == request.FileId).OrderBy(c => c.EndDateUnix).ToList();
+            if (months.Count == 0) return NotFound("No paid month of this item on this Store");
+            var last = months[^1];
+            var paidUntil = last.EndDateUnix!.Value;
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (now > paidUntil + GraceSeconds) return StatusCode(410, "The grace period has ended; the item is being deleted");
+
+            var start = DateTimeOffset.FromUnixTimeSeconds(paidUntil);
+            var contract = new StorageContract
+            {
+                ContractId = Guid.NewGuid().ToString("N"),
+                ContractType = "TimeFixed",
+                AppPublicKey = userPubKey,
+                StorageNodePublicKey = nodeKey,
+                StartDateUnix = paidUntil,
+                EndDateUnix = start.AddMonths(1).ToUnixTimeSeconds(),
+                TotalFileSize = last.TotalFileSize,
+                TotalFee = Math.Round(charge, 10),
+                FileIds = last.FileIds.ToList(), // the item first, then its readers' rows, as in the first month
+                CreatedAtUnix = now,
+                Status = "PendingAppApproval",
+                RenewalOfContractId = last.ContractId,
+            };
+            var created = await _contractService.CreateContractAsync(contract);
+            return Ok(new
+            {
+                created.ContractId,
+                created.ContractType,
+                created.Status,
+                created.StartDateUnix,
+                created.EndDateUnix,
+                created.TotalFileSize,
+                created.TotalFee,
+                totalFeeCanonical = created.TotalFee.ToString("F10", System.Globalization.CultureInfo.InvariantCulture),
+                contractHash = StorageContract.ComputeContractHash(created),
+                content = StorageContract.GetContractContent(created),
+            });
+        }
+
+        /// <summary>
+        /// The caller's items on this Store and how long each is paid for (from the monthly contracts this Store
+        /// signed): paidUntil, graceUntil (renewal still accepted), deleteAfter (the Store may delete it), and the
+        /// last month's fee. The App reminds the user from this, without asking Central.
+        /// </summary>
+        [HttpGet("terms")]
+        public async Task<IActionResult> TermsAsync()
+        {
+            var userPubKey = Request.Headers["X-User-PubKey"].ToString();
+            if (string.IsNullOrEmpty(userPubKey)) return BadRequest("User public key is required");
+            var items = (await _contractService.ListMonthlyContractsAsync(GetStorageNodePublicKey(), userPubKey))
+                .GroupBy(c => c.FileIds[0])
+                .Select(g =>
+                {
+                    var last = g.OrderBy(c => c.EndDateUnix).Last();
+                    var paidUntil = last.EndDateUnix!.Value;
+                    return new
+                    {
+                        fileId = g.Key,
+                        paidUntil,
+                        graceUntil = paidUntil + GraceSeconds,
+                        deleteAfter = paidUntil + GraceSeconds + DeleteAfterSeconds,
+                        monthlyFee = last.TotalFee,
+                        sizeBytes = last.TotalFileSize,
+                        lastContractId = last.ContractId,
+                    };
+                })
+                .OrderBy(i => i.paidUntil)
+                .ToList();
+            return Ok(new { storageNodePublicKey = GetStorageNodePublicKey(), items });
+        }
+
+        private long GraceSeconds => (long)(HttpContext.RequestServices.GetService<IConfiguration>()?
+            .GetValue("StorageNode:Billing:GraceDays", 30.0) ?? 30.0) * 86400;
+
+        private long DeleteAfterSeconds => (long)(HttpContext.RequestServices.GetService<IConfiguration>()?
+            .GetValue("StorageNode:Billing:DeleteAfterDays", 7.0) ?? 7.0) * 86400;
+
+        /// <summary>Puts a signed renewal on chain as its StorageOperation, with the item's own metadata row.</summary>
+        private async Task<StorageContract> SubmitRenewalAsync(StorageContract contract)
+        {
+            try
+            {
+                var files = HttpContext.RequestServices.GetService<IFileStorageService>();
+                var chain = HttpContext.RequestServices.GetService<IBlockchainService>();
+                if (files == null || chain == null) return contract;
+                var rows = await files.GetAllMetadataForFileAsync(contract.FileIds[0]);
+                var metadata = rows.FirstOrDefault(m => string.Equals(m.OwnerPubKey ?? m.RecipientPubKey, contract.AppPublicKey, StringComparison.OrdinalIgnoreCase))
+                               ?? rows.FirstOrDefault();
+                if (metadata == null) return contract;
+                contract.SubmitAttempts++;
+                contract.LastSubmitAttemptUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var r = await chain.SubmitStorageOperationAsync(metadata, contract);
+                if (r.Success) { contract.BlockchainSubmittedAtUnix = contract.LastSubmitAttemptUnix; contract.LastSubmitError = null; }
+                else contract.LastSubmitError = r.ErrorMessage;
+                return await _contractService.UpdateContractAsync(contract);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("[ContractController] Renewal {ContractId} not submitted yet: {Error}", contract.ContractId, ex.Message);
+                return contract;
+            }
+        }
+
         [HttpGet("{contractId}")]
         public async Task<IActionResult> GetContractAsync(string contractId)
         {
@@ -549,6 +690,8 @@ namespace DeltaniumStore.Controllers
         public int SigningVersion { get; set; }
         /// <summary>For v1: the message the App signed (TimeFixed|... or OpenEnded|...).</summary>
         public string? MessageToSign { get; set; }
+        /// <summary>Central's signature over the contract hash (fee right and paid). Required for a monthly contract.</summary>
+        public string? CentralSignature { get; set; }
     }
 
     public class ValidateContractRequest
@@ -562,6 +705,13 @@ namespace DeltaniumStore.Controllers
     /// Request model for creating a storage contract.
     /// App proposes storage terms; Storage Node calculates and returns fee.
     /// </summary>
+    public class RenewContractRequest
+    {
+        public string FileId { get; set; } = "";
+        /// <summary>The month's fee this Store receives (the App's share of Central's renewal quote).</summary>
+        public decimal? CentralCharge { get; set; }
+    }
+
     public class CreateContractRequest
     {
         public string ContractType { get; set; } // "TimeFixed" or "OpenEnded"

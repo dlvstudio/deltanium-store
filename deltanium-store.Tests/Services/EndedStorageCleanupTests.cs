@@ -185,5 +185,39 @@ namespace deltanium_store.Tests.Services
             reopened.Get("a")!.DeleteAfter.Should().Be(50);
             reopened.Due(100).Select(d => d.FileId).Should().Equal("a");
         }
+
+        [Fact]
+        public async Task An_item_paid_month_by_month_is_deleted_only_after_its_last_month_plus_grace()
+        {
+            var node = new Key().PubKey.ToHex();
+            await Entry("img", "img-b0", contractId: "m1");
+            await Entry("img-f1", "img-b0-f1", contractId: "m1");
+            Contract("m1", "img");
+            await Entry("paid", "paid-b0", contractId: "p1");
+            const long day = 86400, start = 1_800_000_000;
+            StorageContract Month(string id, string fileId, long from) => new()
+            {
+                ContractId = id, ContractType = "TimeFixed", StorageNodePublicKey = node, AppPublicKey = "alice",
+                StartDateUnix = from, EndDateUnix = from + 30 * day, FileIds = new() { fileId }, Status = "Active",
+            };
+            _contracts.Setup(c => c.ListMonthlyContractsAsync(node, null)).ReturnsAsync(new List<StorageContract>
+            {
+                Month("m1", "img", start), Month("m2", "img", start + 30 * day),  // two months paid, then nothing
+                Month("p1", "paid", start + 60 * day),                            // paid further
+            });
+            var svc = new EndedStorageCleanupService(null!, _files, _index,
+                new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["NodeConfig:PublicKey"] = node }).Build(),
+                NullLogger<EndedStorageCleanupService>.Instance, _egress, _contracts.Object);
+            var chain = new FakeChain();
+            var lastPaid = start + 60 * day;
+
+            (await svc.RunOnceAsync(chain, CentralPub, _centralApi.Object, nowUnix: lastPaid + 36 * day)).Items.Should().Be(0); // in grace
+            var r = await svc.RunOnceAsync(chain, CentralPub, _centralApi.Object, nowUnix: lastPaid + 37 * day);
+            r.Items.Should().Be(1);
+            (await _files.FileExistsAsync("img")).Should().BeFalse();
+            (await _files.FileExistsAsync("img-f1")).Should().BeFalse();  // the follower's row of the same item
+            (await _files.FileExistsAsync("paid")).Should().BeTrue();
+            (await svc.RunOnceAsync(chain, CentralPub, _centralApi.Object, nowUnix: lastPaid + 40 * day)).Items.Should().Be(0); // once
+        }
     }
 }

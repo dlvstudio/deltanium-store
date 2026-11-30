@@ -33,6 +33,7 @@ namespace DeltaniumStore.Services
         private readonly ILogger<EndedStorageCleanupService> _log;
         private readonly IEgressTracker? _egress;
         private readonly IStorageContractService? _contracts;
+        private readonly string? _nodeKey;
         private readonly TimeSpan _interval;
         private readonly bool _enabled;
 
@@ -42,6 +43,9 @@ namespace DeltaniumStore.Services
         {
             _egress = egress;
             _contracts = contracts;
+            _nodeKey = string.IsNullOrWhiteSpace(config["NodeConfig:PublicKey"]) && services == null
+                ? null // tests without a node identity
+                : DeltaniumStore.Security.NodeKey.PublicKeyHex(config["NodeConfig:PublicKey"]);
             _services = services;
             _files = files;
             _index = index;
@@ -89,6 +93,10 @@ namespace DeltaniumStore.Services
             var sync = await _index.SyncAsync(chain, centralPublicKey);
             int entries = 0, blocks = 0, reported = 0;
             var due = _index.Due(nowUnix);
+            // Items paid directly, month by month: due once the last month this Store signed for, plus the grace
+            // period and the keep days, has passed (no newer month was paid).
+            foreach (var fileId in await MonthlyDueAsync(nowUnix))
+                if (!due.Exists(d => d.FileId == fileId)) due.Add((fileId, new StorageTermIndex.Term { Status = "unpaid" }));
             foreach (var (fileId, term) in due)
             {
                 ct.ThrowIfCancellationRequested();
@@ -108,6 +116,17 @@ namespace DeltaniumStore.Services
             return new PassResult(sync?.Read ?? 0, sync?.Rejected ?? 0, due.Count, entries, blocks, reported);
         }
 
+        private async Task<List<string>> MonthlyDueAsync(long nowUnix)
+        {
+            if (_contracts == null || string.IsNullOrWhiteSpace(_nodeKey)) return new();
+            var keep = (long)(_config.GetValue("StorageNode:Billing:GraceDays", 30.0) + _config.GetValue("StorageNode:Billing:DeleteAfterDays", 7.0)) * 86400;
+            return (await _contracts.ListMonthlyContractsAsync(_nodeKey))
+                .GroupBy(c => c.FileIds[0])
+                .Where(g => g.Max(c => c.EndDateUnix!.Value) + keep <= nowUnix && _index.Get(g.Key)?.Deleted != true)
+                .Select(g => g.Key)
+                .ToList();
+        }
+
         /// <summary>
         /// The item's reader rows on this Store: rows uploaded under the same storage contract as the item's own row,
         /// when that contract names this item alone (an old shared contract, e.g. a chat bundle, is never followed).
@@ -118,7 +137,10 @@ namespace DeltaniumStore.Services
             var own = (await _files.GetAllMetadataForFileAsync(fileId)).FirstOrDefault(m => !string.IsNullOrEmpty(m.ContractId));
             if (own?.ContractId == null) return new();
             var contract = await _contracts.GetContractAsync(own.ContractId);
-            if (contract == null || contract.FileIds.Count != 1 || contract.FileIds[0] != fileId) return new();
+            if (contract == null) return new();
+            // A monthly contract names the item and its readers' rows itself.
+            if (contract.IsMonthly && contract.FileIds[0] == fileId) return contract.FileIds.Skip(1).Distinct().ToList();
+            if (contract.FileIds.Count != 1 || contract.FileIds[0] != fileId) return new();
             return (await _files.ListMetadataByContractAsync(own.ContractId)).Select(m => m.FileId).Where(id => id != fileId).Distinct().ToList();
         }
     }

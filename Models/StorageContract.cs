@@ -50,6 +50,26 @@ namespace DeltaniumStore.Models
         /// <summary>File whose upload passed the submit checks; set before the first submit so a failed submit
         /// can be retried later by StorageOperationResubmitService.</summary>
         public string? PendingSubmitFileId { get; set; }
+        /// <summary>
+        /// Central's signature over the contract hash: the fee is right and the owner has paid it to this Store
+        /// (POST /api/storedfile/pay). A monthly contract is signed by this Store only after it holds this.
+        /// </summary>
+        public string? CentralSignature { get; set; }
+        /// <summary>For a renewal: the contract whose paid month it extends (bookkeeping, not signed content).</summary>
+        public string? RenewalOfContractId { get; set; }
+
+        /// <summary>Longest period one monthly contract may cover (a calendar month plus slack).</summary>
+        public const long MonthlyMaxSeconds = 32L * 86400;
+
+        /// <summary>
+        /// A paid month (direct payment to this Store): TimeFixed, start..end at most a month, for one item. FileIds[0]
+        /// is the item (the owner's row); the others are its readers' rows. Older contracts (open-ended, or prepaid for
+        /// a year through Central's escrow) are not.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool IsMonthly =>
+            string.Equals(ContractType, "TimeFixed", StringComparison.OrdinalIgnoreCase) && EndDateUnix is { } end &&
+            end > StartDateUnix && end - StartDateUnix <= MonthlyMaxSeconds && FileIds.Count >= 1;
         public int SubmitAttempts { get; set; }
         public long? LastSubmitAttemptUnix { get; set; }
         public string? LastSubmitError { get; set; }

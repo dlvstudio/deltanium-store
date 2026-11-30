@@ -139,7 +139,14 @@ namespace DeltaniumStore.Services
             // Every stored item has its own contract now (posts, comments, reactions, files, chat messages), and the
             // upload recorded which file it submits for: retry exactly that one, whatever its type.
             if (!string.IsNullOrEmpty(contract.PendingSubmitFileId))
-                return rows.FirstOrDefault(m => string.Equals(m.FileId, contract.PendingSubmitFileId, StringComparison.OrdinalIgnoreCase));
+            {
+                var own = rows.FirstOrDefault(m => string.Equals(m.FileId, contract.PendingSubmitFileId, StringComparison.OrdinalIgnoreCase));
+                // A renewal uploaded nothing: its item's rows carry the first month's contract id.
+                if (own == null && contract.RenewalOfContractId != null)
+                    own = (await _files.GetAllMetadataForFileAsync(contract.PendingSubmitFileId))
+                        .FirstOrDefault(m => SameKey(m.OwnerPubKey, contract.AppPublicKey) || SameKey(m.RecipientPubKey, contract.AppPublicKey));
+                return own;
+            }
             // Legacy contracts only ever covered these types.
             rows = rows.Where(m => LegacySubmittedTypes.Contains(m.Type ?? "")).ToList();
 

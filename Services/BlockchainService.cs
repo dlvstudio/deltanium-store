@@ -111,6 +111,8 @@ namespace DeltaniumStore.Services
                             hash = contract.ContractHash,
                             appSignature = contract.AppSignature,
                             storageNodeSignature = contract.StorageNodeSignature,
+                            // Central confirmed the fee and the payment (required on a monthly contract).
+                            centralSignature = contract.CentralSignature,
                             content = StorageContract.GetContractContent(contract)
                         }
                     },

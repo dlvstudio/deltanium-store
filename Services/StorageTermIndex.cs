@@ -182,11 +182,13 @@ namespace DeltaniumStore.Services
                     .Select(kv => (kv.Key, kv.Value)).ToList();
         }
 
+        /// <summary>Records that this Store deleted the item (also items it learned about from its own monthly contracts).</summary>
         public void MarkDeleted(string fileId)
         {
             lock (_gate)
             {
                 if (_state.Items.TryGetValue(fileId, out var t)) t.Deleted = true;
+                else _state.Items[fileId] = new Term { Status = "unpaid", Deleted = true, Height = -1 };
                 Save();
             }
         }

@@ -51,6 +51,12 @@ namespace DeltaniumStore.Services
 
         /// <summary>Active contracts whose StorageOperation has not reached the Blocker yet.</summary>
         Task<List<StorageContract>> ListUnsubmittedContractsAsync();
+
+        /// <summary>
+        /// Active monthly contracts (paid months) this Store signed, optionally of one App. Stores may share one
+        /// contract database, so the node's own key filters them.
+        /// </summary>
+        Task<List<StorageContract>> ListMonthlyContractsAsync(string storageNodePublicKey, string? appPublicKey = null);
     }
 
     public class StorageContractService : IStorageContractService
@@ -178,6 +184,16 @@ namespace DeltaniumStore.Services
             }
 
             return active;
+        }
+
+        public Task<List<StorageContract>> ListMonthlyContractsAsync(string storageNodePublicKey, string? appPublicKey = null)
+        {
+            var list = _contractCache.Values
+                .Where(c => c.Status == "Active" && c.IsMonthly &&
+                            string.Equals(c.StorageNodePublicKey, storageNodePublicKey, StringComparison.OrdinalIgnoreCase) &&
+                            (appPublicKey == null || string.Equals(c.AppPublicKey, appPublicKey, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            return Task.FromResult(list);
         }
 
         public Task<List<StorageContract>> ListUnsubmittedContractsAsync()
