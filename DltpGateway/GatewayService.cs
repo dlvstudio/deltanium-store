@@ -86,7 +86,7 @@ public class GatewayService : BackgroundService
                 idle.CancelAfter(TimeSpan.FromMinutes(5));
                 var req = await Wire.ReadFrameOrEndAsync<DltpRequest>(ssl, idle.Token);
                 if (req == null) break;
-                var res = await ForwardAsync(http, upstream, $"{sni}:{port}", req, stop);
+                var res = await ForwardAsync(http, upstream, $"{sni}:{port}", req, ClientIp(client), stop);
                 await Wire.WriteFrameAsync(ssl, res, stop);
             }
         }
@@ -96,7 +96,11 @@ public class GatewayService : BackgroundService
         }
     }
 
-    private async Task<DltpResponse> ForwardAsync(HttpClient http, string upstream, string defaultAuthority, DltpRequest req, CancellationToken ct)
+    /// <summary>The caller's IP, for the node's per-client rate limits (it sees only this gateway's address).</summary>
+    private static string ClientIp(TcpClient c) =>
+        (c.Client.RemoteEndPoint as System.Net.IPEndPoint)?.Address is { } a ? (a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a).ToString() : "";
+
+    private async Task<DltpResponse> ForwardAsync(HttpClient http, string upstream, string defaultAuthority, DltpRequest req, string clientIp, CancellationToken ct)
     {
         try
         {
@@ -114,6 +118,9 @@ public class GatewayService : BackgroundService
             msg.Headers.Remove("X-Dltp-Authority");
             msg.Headers.TryAddWithoutValidation("X-Dltp-Authority",
                 req.Headers.TryGetValue("Host", out var h) && !string.IsNullOrWhiteSpace(h) ? h : defaultAuthority);
+            // Who is calling: set here, never taken from the caller.
+            msg.Headers.Remove("X-Dltp-Client");
+            if (clientIp != "") msg.Headers.TryAddWithoutValidation("X-Dltp-Client", clientIp);
 
             using var res = await http.SendAsync(msg, ct);
             var bytes = await res.Content.ReadAsByteArrayAsync(ct);
