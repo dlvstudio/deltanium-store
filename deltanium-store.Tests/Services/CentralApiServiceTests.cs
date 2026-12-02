@@ -32,6 +32,7 @@ namespace deltanium_store.Tests.Services
             
             // Setup default configuration
             _mockConfig.Setup(c => c["CentralApi:BaseUrl"]).Returns("http://localhost:5002");
+            _mockConfig.Setup(c => c["Blockchain:BlockerApi"]).Returns("http://localhost:5003");
             _mockConfigSection.Setup(c => c.Value).Returns("30");
             _mockConfig.Setup(c => c.GetSection("CentralApi:Timeout")).Returns(_mockConfigSection.Object);
             
@@ -49,7 +50,8 @@ namespace deltanium_store.Tests.Services
                 new { publicKey = TestDataBuilder.CreateCompressedPublicKey() }
             };
             
-            var responseJson = JsonSerializer.Serialize(new { users = followingUsers });
+            // Follows are on chain: the Blocker answers GET /api/social/following/{key} with an array.
+            var responseJson = JsonSerializer.Serialize(followingUsers);
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(responseJson, System.Text.Encoding.UTF8, "application/json")
@@ -60,7 +62,7 @@ namespace deltanium_store.Tests.Services
                 .Setup<Task<HttpResponseMessage>>(
                     "SendAsync",
                     ItExpr.Is<HttpRequestMessage>(req => 
-                        req.RequestUri.ToString().Contains("/api/user/following")),
+                        req.RequestUri.ToString().StartsWith("http://localhost:5003/api/social/following/")),
                     ItExpr.IsAny<CancellationToken>())
                 .ReturnsAsync(response);
 
@@ -146,11 +148,13 @@ namespace deltanium_store.Tests.Services
         {
             // Arrange
             var userPubKey = TestDataBuilder.CreateCompressedPublicKey();
+            // Profiles are on chain: the Blocker's GET /api/social/profile/{key} (name, bio, avatar; no e-mail exists).
             var userInfo = new Dictionary<string, object>
             {
                 { "publicKey", userPubKey },
-                { "fullName", "Test User" },
-                { "email", "test@example.com" }
+                { "name", "Test User" },
+                { "avatar", "file-1" },
+                { "hasProfile", true }
             };
             
             var responseJson = JsonSerializer.Serialize(userInfo);
@@ -164,7 +168,7 @@ namespace deltanium_store.Tests.Services
                 .Setup<Task<HttpResponseMessage>>(
                     "SendAsync",
                     ItExpr.Is<HttpRequestMessage>(req => 
-                        req.RequestUri.ToString().Contains("/api/user/")),
+                        req.RequestUri.ToString().StartsWith("http://localhost:5003/api/social/profile/")),
                     ItExpr.IsAny<CancellationToken>())
                 .ReturnsAsync(response);
 
@@ -174,7 +178,9 @@ namespace deltanium_store.Tests.Services
             // Assert
             result.Should().NotBeEmpty();
             result.Should().ContainKey("publicKey");
-            result.Should().ContainKey("fullName");
+            result["fullName"].Should().Be("Test User");     // the names the feed reads
+            result["avatarUrl"].Should().Be("file-1");
+            result.Should().NotContainKey("email");
         }
 
         [Fact]

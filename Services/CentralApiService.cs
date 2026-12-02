@@ -28,6 +28,8 @@ namespace DeltaniumStore.Services
     {
         private readonly HttpClient _httpClient;
         private readonly string _centralApiUrl;
+        /// <summary>Profiles and follows are on chain: read from this Store's Blocker.</summary>
+        private readonly string _blockerApiUrl;
         private readonly int _timeoutSeconds;
         private readonly Func<Key?> _nodeKey;
 
@@ -44,6 +46,7 @@ namespace DeltaniumStore.Services
         {
             _httpClient = httpClient;
             _centralApiUrl = configuration["CentralApi:BaseUrl"] ?? "http://localhost:5002";
+            _blockerApiUrl = (configuration["Blockchain:BlockerApi"] ?? "http://localhost:5003").TrimEnd('/');
             _timeoutSeconds = configuration.GetValue<int>("CentralApi:Timeout", 30);
             _nodeKey = () => CachedNodeKey.Value;
             
@@ -54,85 +57,55 @@ namespace DeltaniumStore.Services
         }
 
         /// <summary>
-        /// Get list of public keys that the user is following
+        /// Keys <paramref name="userPublicKey"/> follows. Follows are on chain (Follow/Unfollow txs the user signs), so this
+        /// asks the Blocker (GET /api/social/following/{key}); Central keeps no follows any more.
         /// </summary>
         public async Task<List<string>> GetFollowingUsersAsync(string userPublicKey)
         {
             try
             {
-                Console.WriteLine($"[CentralApiService] Fetching following users for: {userPublicKey}");
-                
-                var response = await _httpClient.GetAsync($"{_centralApiUrl}/api/user/following?userPubKey={userPublicKey}");
-
-                if (response.IsSuccessStatusCode)
+                var response = await _httpClient.GetAsync($"{_blockerApiUrl}/api/social/following/{Uri.EscapeDataString(userPublicKey.Trim())}?limit=5000");
+                if (!response.IsSuccessStatusCode)
                 {
-                    var content = await response.Content.ReadAsStringAsync();
-                    Console.WriteLine($"[CentralApiService] Response: {content}");
-                    
-                    var result = JsonSerializer.Deserialize<JsonElement>(content);
-                    
-                    // Parse the response to extract public keys
-                    if (result.TryGetProperty("users", out var usersElement) && usersElement.ValueKind == JsonValueKind.Array)
-                    {
-                        var followingUsers = new List<string>();
-                        
-                        foreach (var userElement in usersElement.EnumerateArray())
-                        {
-                            if (userElement.TryGetProperty("publicKey", out var pubKeyElement))
-                            {
-                                var pubKey = pubKeyElement.GetString();
-                                if (!string.IsNullOrEmpty(pubKey))
-                                {
-                                    followingUsers.Add(pubKey);
-                                }
-                            }
-                        }
-                        
-                        Console.WriteLine($"[CentralApiService] Found {followingUsers.Count} following users");
-                        return followingUsers;
-                    }
+                    Console.WriteLine($"[CentralApiService] Following from the Blocker failed: {(int)response.StatusCode}");
+                    return new List<string>();
                 }
-                else
-                {
-                    Console.WriteLine($"[CentralApiService] API request failed: {response.StatusCode} - {response.ReasonPhrase}");
-                }
-                
-                return new List<string>();
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                return doc.RootElement.ValueKind == JsonValueKind.Array
+                    ? doc.RootElement.EnumerateArray()
+                        .Select(e => e.TryGetProperty("publicKey", out var pk) ? pk.GetString() : null)
+                        .Where(pk => !string.IsNullOrEmpty(pk)).Select(pk => pk!).ToList()
+                    : new List<string>();
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[CentralApiService] Error fetching following users: {ex.Message}");
+                Console.WriteLine($"[CentralApiService] Error fetching following from the Blocker: {ex.Message}");
                 return new List<string>();
             }
         }
 
         /// <summary>
-        /// Get user information from central API
+        /// A key's public profile, from the chain (ProfileUpdate txs, read from the Blocker). Keys: publicKey, fullName,
+        /// bio, avatarUrl (the names the feed already uses). Only publicKey when the key never set a profile.
         /// </summary>
         public async Task<Dictionary<string, object>> GetUserInfoAsync(string userPublicKey)
         {
             try
             {
-                Console.WriteLine($"[CentralApiService] Fetching user info for: {userPublicKey}");
-                
-                var response = await _httpClient.GetAsync($"{_centralApiUrl}/api/user/{userPublicKey}");
-
-                if (response.IsSuccessStatusCode)
-                {
-                    var content = await response.Content.ReadAsStringAsync();
-                    var result = JsonSerializer.Deserialize<Dictionary<string, object>>(content);
-                    return result ?? new Dictionary<string, object>();
-                }
-                else
-                {
-                    Console.WriteLine($"[CentralApiService] User info request failed: {response.StatusCode}");
-                }
-                
-                return new Dictionary<string, object>();
+                var response = await _httpClient.GetAsync($"{_blockerApiUrl}/api/social/profile/{Uri.EscapeDataString(userPublicKey.Trim())}");
+                if (!response.IsSuccessStatusCode) return new Dictionary<string, object>();
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                var r = doc.RootElement;
+                string? S(string n) => r.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                var info = new Dictionary<string, object> { ["publicKey"] = S("publicKey") ?? userPublicKey };
+                if (S("name") is { } name) info["fullName"] = name;
+                if (S("bio") is { } bio) info["bio"] = bio;
+                if (S("avatar") is { } avatar) info["avatarUrl"] = avatar;
+                return info;
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[CentralApiService] Error fetching user info: {ex.Message}");
+                Console.WriteLine($"[CentralApiService] Error fetching a profile from the Blocker: {ex.Message}");
                 return new Dictionary<string, object>();
             }
         }
