@@ -70,7 +70,7 @@ namespace DeltaniumStore.Services
             var message = $"DELTANIUM-TX-VERSION\n{txId}\nstore\n{version}\n{commit}";
             var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(NetworkScope.Scope(message)));
             var sig = Convert.ToBase64String(key.Sign(new NBitcoin.uint256(hash)).ToDER());
-            return new VersionOriginInfo("store", version, commit, key.PubKey.ToHex(), sig);
+            return new VersionOriginInfo("store", version, commit, key.PubKey.ToHex(), sig, DeltaniumStore.Security.SystemPq.Sign(key, message));
         }
 
         public record VersionOriginInfo(
@@ -78,7 +78,9 @@ namespace DeltaniumStore.Services
             [property: System.Text.Json.Serialization.JsonPropertyName("version")] string Version,
             [property: System.Text.Json.Serialization.JsonPropertyName("commit")] string Commit,
             [property: System.Text.Json.Serialization.JsonPropertyName("publicKey")] string PublicKey,
-            [property: System.Text.Json.Serialization.JsonPropertyName("signature")] string Signature);
+            [property: System.Text.Json.Serialization.JsonPropertyName("signature")] string Signature,
+            // ML-DSA half (system context): required by the Blockers once this Store's key bound its ML-DSA key.
+            [property: System.Text.Json.Serialization.JsonPropertyName("pqSignature")] string? PqSignature = null);
 
         /// <summary>
         /// Submit a StorageOperation transaction that includes contract proof.
@@ -111,8 +113,10 @@ namespace DeltaniumStore.Services
                             hash = contract.ContractHash,
                             appSignature = contract.AppSignature,
                             storageNodeSignature = contract.StorageNodeSignature,
+                            storageNodePqSignature = contract.StorageNodePqSignature,
                             // Central confirmed the fee and the payment (required on a monthly contract).
                             centralSignature = contract.CentralSignature,
+                            centralPqSignature = contract.CentralPqSignature,
                             content = StorageContract.GetContractContent(contract)
                         }
                     },

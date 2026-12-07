@@ -31,6 +31,8 @@ namespace DeltaniumStore.Security
         public const string ItemKey = "deltanium.central-authenticated";
         public const string TimestampHeader = "X-Central-Timestamp";
         public const string SignatureHeader = "X-Central-Signature";
+        /// <summary>Central's ML-DSA signature over the same message (SystemPq), needed from PQ_SYSTEM_REQUIRED_SINCE.</summary>
+        public const string PqSignatureHeader = "X-Central-PQ-Signature";
         public static readonly TimeSpan MaxClockSkew = TimeSpan.FromMinutes(5);
 
         private static readonly ConcurrentDictionary<string, DateTime> Used = new();
@@ -88,6 +90,8 @@ namespace DeltaniumStore.Security
                 message = BuildMessage(req.Method, own, req.Path.Value ?? "", timestamp, bodyHash);
                 if (!Verify(centralKey, NetworkScope.Scope(message), signature)) return (false, "Invalid Central signature");
             }
+            var pq = req.Headers.TryGetValue(PqSignatureHeader, out var pqH) ? pqH.ToString() : null;
+            if (SystemPq.CheckCentral(message, pq, ts) is { } pqError) return (false, pqError);
 
             var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(message)));
             var now = DateTime.UtcNow;

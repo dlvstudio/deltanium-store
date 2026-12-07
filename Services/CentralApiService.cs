@@ -18,7 +18,6 @@ namespace DeltaniumStore.Services
     {
         Task<List<string>> GetFollowingUsersAsync(string userPublicKey);
         Task<Dictionary<string, object>> GetUserInfoAsync(string userPublicKey);
-        Task<string?> ValidatePreTokenAsync(string token);
         /// <summary>Tell Central the reactions and comments on an ended post, so it stops renewing them.</summary>
         Task<int> ReportChildrenEndedAsync(string parentFileId, IReadOnlyCollection<string> childFileIds);
     }
@@ -118,11 +117,14 @@ namespace DeltaniumStore.Services
         {
             var ts = (now ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds().ToString();
             var bodyHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
-            var message = NetworkScope.Scope(request.Method.Method.ToUpperInvariant() + request.RequestUri!.PathAndQuery + ts + bodyHash);
+            var unscoped = request.Method.Method.ToUpperInvariant() + request.RequestUri!.PathAndQuery + ts + bodyHash;
+            var message = NetworkScope.Scope(unscoped);
             var sig = key.Sign(new uint256(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(message))));
             request.Headers.TryAddWithoutValidation("X-User-PubKey", key.PubKey.ToHex());
             request.Headers.TryAddWithoutValidation("X-Timestamp", ts);
             request.Headers.TryAddWithoutValidation("X-Signature", Convert.ToBase64String(sig.ToDER()));
+            // Its ML-DSA half: required by Central once this Store's key has bound its ML-DSA key.
+            DeltaniumStore.Security.NodePq.AddRequestSignature(request, key, unscoped);
         }
 
         private async Task<JsonElement?> PostSignedAsync(string path, string body)
@@ -159,43 +161,5 @@ namespace DeltaniumStore.Services
             }
         }
 
-        /// <summary>
-        /// Validate PRE token and return rk (base64) if authorized.
-        /// </summary>
-        public async Task<string?> ValidatePreTokenAsync(string token)
-        {
-            try
-            {
-                var url = $"{_centralApiUrl}/api/policy/validate-token";
-                var body = JsonSerializer.Serialize(new Dictionary<string, string> { { "token", token } });
-                using var request = new HttpRequestMessage(HttpMethod.Post, url)
-                {
-                    Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
-                };
-                // Central only lets an active registered Store redeem PRE tokens: sign with this node's key.
-                var key = _nodeKey();
-                if (key == null)
-                {
-                    Console.WriteLine("[CentralApiService] ValidatePreToken: no node key configured");
-                    return null;
-                }
-                SignAsNode(request, body, key);
-
-                var resp = await _httpClient.SendAsync(request);
-                if (!resp.IsSuccessStatusCode) return null;
-                var json = await resp.Content.ReadAsStringAsync();
-                var doc = JsonSerializer.Deserialize<JsonElement>(json);
-                if (doc.ValueKind == JsonValueKind.Object && doc.TryGetProperty("rk", out var rkEl))
-                {
-                    return rkEl.GetString();
-                }
-                return null;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[CentralApiService] ValidatePreToken failed: {ex.Message}");
-                return null;
-            }
-        }
     }
 } 

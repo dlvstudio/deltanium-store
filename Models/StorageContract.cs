@@ -40,6 +40,8 @@ namespace DeltaniumStore.Models
         public string MessageToSign { get; set; } = string.Empty;
         public string AppSignature { get; set; } = string.Empty;
         public string StorageNodeSignature { get; set; } = string.Empty;
+        /// <summary>ML-DSA-87 half of StorageNodeSignature (system context, this Store's SystemPq key) over ContractHash.</summary>
+        public string? StorageNodePqSignature { get; set; }
         
         // Metadata
         public long CreatedAtUnix { get; set; }
@@ -55,6 +57,8 @@ namespace DeltaniumStore.Models
         /// (POST /api/storedfile/pay). A monthly contract is signed by this Store only after it holds this.
         /// </summary>
         public string? CentralSignature { get; set; }
+        /// <summary>Its ML-DSA half (SystemPq), over the same contract hash; needed from PQ_SYSTEM_REQUIRED_SINCE.</summary>
+        public string? CentralPqSignature { get; set; }
         /// <summary>For a renewal: the contract whose paid month it extends (bookkeeping, not signed content).</summary>
         public string? RenewalOfContractId { get; set; }
 

@@ -69,23 +69,23 @@ namespace DeltaniumStore.Models
         
         public string EncryptedType { get; set; } = "encrypted"; // 'public' hoặc 'encrypted'
 
-        // PRE (Option 2) fields - optional
+        // Followers / subscribers posts (group keys over ML-KEM, scheme CPQ3) - optional
         [JsonPropertyName("policyTag")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? PolicyTag { get; set; } = null; // e.g., followers:2025
+        public string? PolicyTag { get; set; } = null; // e.g., followers-v3:2026-12
 
         [JsonPropertyName("capsuleFor")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? CapsuleFor { get; set; } = null; // "tag" when using PRE
+        public string? CapsuleFor { get; set; } = null; // "tag" for a followers / subscribers post
 
         [JsonPropertyName("policyScheme")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? PolicyScheme { get; set; } = null; // e.g., CPRE
+        public string? PolicyScheme { get; set; } = null; // CPQ3
 
-        // 🆕 Owner public key - needed for PRE posts to identify author in feeds
+        // Owner public key: identifies the author of a followers post in feeds
         [JsonPropertyName("ownerPubKey")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? OwnerPubKey { get; set; } = null; // Author's public key for PRE posts
+        public string? OwnerPubKey { get; set; } = null; // Author's public key
 
         // 🆕 STORAGE CONTRACT TRACKING
         /// <summary>
@@ -117,9 +117,9 @@ namespace DeltaniumStore.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public long? ContractEndDate { get; set; } = null;
 
-        // 🆕 HYBRID PRE: PRE capsule for followers (while encryptedKey is ECIES for author)
+        // Followers post: the content key sealed under the month's group key (encryptedKey is the author's own copy)
         [JsonPropertyName("encapsulatedForRecipient")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public byte[]? EncapsulatedForRecipient { get; set; } = null; // PRE capsule for followers to re-encrypt
+        public byte[]? EncapsulatedForRecipient { get; set; } = null; // DGK3 capsule
     }
 }

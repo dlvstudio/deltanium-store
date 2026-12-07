@@ -165,7 +165,14 @@ namespace DeltaniumStore.Middleware
                 // Verify signature
                 var isValid = pubKey.Verify(new uint256(messageHash), signatureBytes);
                 _logger.LogInformation("Signature verification result: {0}", isValid);
-                return isValid;
+                if (!isValid) return false;
+                var pq = context.Request.Headers.TryGetValue("X-PQ-Signature", out var pqH) ? pqH.ToString() : null;
+                if (await DeltaniumStore.Security.UserPq.CheckAsync(pubKeyHex, context.Request.Method, message, timestampValue, pq) is { } pqError)
+                {
+                    _logger.LogWarning("Refused {Method} {Path} from {PubKey}: {Error}", context.Request.Method, context.Request.Path, pubKeyHex, pqError);
+                    return false;
+                }
+                return true;
             }
             catch (Exception ex)
             {

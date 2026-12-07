@@ -215,10 +215,12 @@ NBitcoin.Key? dltpNodeKey = null; // cached once found (registration may create 
 builder.Services.AddSingleton(new DeltaniumStore.Dltp.NodeDltpOptions
 {
     NodeKey = () => dltpNodeKey ??= TryLoadNodeKey(),
-    CentralUrl = () => builder.Configuration["NodeRegistration:ApiUrl"] ?? builder.Configuration["CentralApi:BaseUrl"],
+    CentralUrl = () => DeltaniumStore.Security.NodePqBindingService.CentralUrl(builder.Configuration),
     Role = "storenode"
 });
 builder.Services.AddHostedService<DeltaniumStore.Dltp.NodeDltpService>();
+builder.Services.AddHttpClient();
+builder.Services.AddHostedService<DeltaniumStore.Security.NodePqBindingService>();
 
 // Browser clients (Flutter web) call store nodes directly for upload/download.
 builder.Services.AddCors(options =>
@@ -357,6 +359,9 @@ app.UseAuthorization();
 app.MapGet("/api/version", () => Results.Ok(BuildInfo.Describe("store")));
 
 // Add signature verification middleware
+// Users' ML-DSA bindings (profile dsa) come from this Store's Blocker.
+DeltaniumStore.Security.UserPq.Lookup = DeltaniumStore.Security.UserPq.FromBlocker(
+    app.Services.GetRequiredService<IHttpClientFactory>(), app.Configuration["Blockchain:BlockerApi"] ?? "http://localhost:5003");
 app.UseSignatureVerification();
 
 // Structured request/response logging

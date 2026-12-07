@@ -274,11 +274,17 @@ namespace DeltaniumStore.Controllers
                     if (string.IsNullOrWhiteSpace(request.CentralSignature) ||
                         !DeltaniumStore.Security.CentralRequestAuth.Verify(centralKey, NetworkScope.Scope(contractHash), request.CentralSignature))
                         return StatusCode(402, "Central has not confirmed this month's payment (centralSignature missing or invalid)");
+                    if (DeltaniumStore.Security.SystemPq.CheckCentral(contractHash, request.CentralPqSignature,
+                            DateTimeOffset.UtcNow.ToUnixTimeSeconds()) is { } pqError)
+                        return StatusCode(402, $"Central has not confirmed this month's payment: {pqError} (centralPqSignature)");
                     contract.CentralSignature = request.CentralSignature;
+                    contract.CentralPqSignature = request.CentralPqSignature;
                 }
 
                 contract.AppSignature = request.AppSignature;
                 contract.StorageNodeSignature = await SignContractAsStorageNodeAsync(contractHash);
+                contract.StorageNodePqSignature = DeltaniumStore.Security.NodeKey.Load() is { } pqKey
+                    ? DeltaniumStore.Security.SystemPq.Sign(pqKey, contractHash) : null;
                 contract.Status = "Active";
                 // A renewal uploads nothing, so nothing else would put it on chain: submit it now (the resubmit
                 // service retries it if the Blocker is down).
@@ -298,6 +304,7 @@ namespace DeltaniumStore.Controllers
                     appSignature = updatedV2.AppSignature,
                     storageNodeSignature = updatedV2.StorageNodeSignature,
                     centralSignature = updatedV2.CentralSignature,
+                    centralPqSignature = updatedV2.CentralPqSignature,
                     content = contentEnvelope,
                     Message = "Contract signed by both parties (V2 hash) and is now Active. Uploads may proceed."
                 });
@@ -489,7 +496,7 @@ namespace DeltaniumStore.Controllers
                 return BadRequest("centralCharge (the month's fee) is required");
 
             var nodeKey = GetStorageNodePublicKey();
-            var months = (await _contractService.ListMonthlyContractsAsync(nodeKey, userPubKey))
+            var months = (await MonthlyContractsOfAsync(nodeKey, userPubKey))
                 .Where(c => c.FileIds[0] == request.FileId).OrderBy(c => c.EndDateUnix).ToList();
             if (months.Count == 0) return NotFound("No paid month of this item on this Store");
             var last = months[^1];
@@ -539,7 +546,7 @@ namespace DeltaniumStore.Controllers
         {
             var userPubKey = Request.Headers["X-User-PubKey"].ToString();
             if (string.IsNullOrEmpty(userPubKey)) return BadRequest("User public key is required");
-            var items = (await _contractService.ListMonthlyContractsAsync(GetStorageNodePublicKey(), userPubKey))
+            var items = (await MonthlyContractsOfAsync(GetStorageNodePublicKey(), userPubKey))
                 .GroupBy(c => c.FileIds[0])
                 .Select(g =>
                 {
@@ -559,6 +566,16 @@ namespace DeltaniumStore.Controllers
                 .OrderBy(i => i.paidUntil)
                 .ToList();
             return Ok(new { storageNodePublicKey = GetStorageNodePublicKey(), items });
+        }
+
+        /// <summary>Monthly contracts of [userPubKey] and of the keys it took over by a KeyRotation (Q5): after a
+        /// rotation the new key renews the old key's items, under its own contracts.</summary>
+        private async Task<List<StorageContract>> MonthlyContractsOfAsync(string nodeKey, string userPubKey)
+        {
+            var all = new List<StorageContract>();
+            foreach (var k in await DeltaniumStore.Security.UserPq.KeysOfAsync(userPubKey))
+                all.AddRange(await _contractService.ListMonthlyContractsAsync(nodeKey, k));
+            return all.GroupBy(c => c.ContractId).Select(g => g.First()).ToList();
         }
 
         private long GraceSeconds => (long)(HttpContext.RequestServices.GetService<IConfiguration>()?
@@ -692,6 +709,8 @@ namespace DeltaniumStore.Controllers
         public string? MessageToSign { get; set; }
         /// <summary>Central's signature over the contract hash (fee right and paid). Required for a monthly contract.</summary>
         public string? CentralSignature { get; set; }
+        /// <summary>Its ML-DSA half (SystemPq); required for a monthly contract from PQ_SYSTEM_REQUIRED_SINCE.</summary>
+        public string? CentralPqSignature { get; set; }
     }
 
     public class ValidateContractRequest

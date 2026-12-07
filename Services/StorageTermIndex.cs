@@ -16,7 +16,7 @@ namespace DeltaniumStore.Services
 {
     /// <summary>One LedgerRows tx (one part of one anchored ledger window) as the chain returns it.</summary>
     public record LedgerRowsTx(string Id, string From, long Timestamp, string Signature, long BlockHeight,
-        long AnchorSeq, int Part, int Parts, string Rows);
+        long AnchorSeq, int Part, int Parts, string Rows, string? PqSignature = null);
 
     /// <summary>Reads confirmed LedgerRows txs from a Blocker (oldest first, above a height).</summary>
     public interface ILedgerRowsSource
@@ -52,7 +52,8 @@ namespace DeltaniumStore.Services
                         e.TryGetProperty(n, out var v) && (v.ValueKind == JsonValueKind.Number ? v.TryGetInt64(out var x) : long.TryParse(v.GetString(), out x)) ? x : 0;
                     if (!it.TryGetProperty("data", out var d) || d.ValueKind != JsonValueKind.Object) continue;
                     list.Add(new LedgerRowsTx(S(it, "id"), S(it, "from"), L(it, "timestamp"), S(it, "signature"), L(it, "blockHeight"),
-                        L(d, "anchorSeq"), (int)L(d, "part"), (int)L(d, "parts"), S(d, "rows")));
+                        L(d, "anchorSeq"), (int)L(d, "part"), (int)L(d, "parts"), S(d, "rows"),
+                        S(it, "pqSignature") is { Length: > 0 } pq ? pq : null));
                 }
                 return list;
             }
@@ -119,7 +120,8 @@ namespace DeltaniumStore.Services
             string.Equals(tx.From, centralPublicKey, StringComparison.OrdinalIgnoreCase) &&
             tx.Rows.Length > 0 &&
             CentralRequestAuth.Verify(centralPublicKey,
-                NetworkScope.Scope(SignPayload(tx.Id, tx.Timestamp, tx.AnchorSeq, tx.Part, tx.Parts, tx.Rows)), tx.Signature);
+                NetworkScope.Scope(SignPayload(tx.Id, tx.Timestamp, tx.AnchorSeq, tx.Part, tx.Parts, tx.Rows)), tx.Signature) &&
+            SystemPq.CheckCentral(SignPayload(tx.Id, tx.Timestamp, tx.AnchorSeq, tx.Part, tx.Parts, tx.Rows), tx.PqSignature, tx.Timestamp) == null;
 
         /// <summary>A published term row read back: null when the row is not a term.</summary>
         public static (string FileId, string Status, long DeleteAfter)? ParseTerm(string? kind, string? refId)
